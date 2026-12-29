@@ -1,0 +1,5 @@
+.env
+de421.bsp
+latest_transit.png
+__pycache__/
+*.pyc
