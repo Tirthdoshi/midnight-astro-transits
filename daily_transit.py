@@ -18,7 +18,8 @@ from typing import Any
 
 import requests
 from PIL import Image, ImageDraw, ImageFont
-from skyfield.api import Loader, Star
+from skyfield import almanac, eclipselib
+from skyfield.api import Loader, Star, wgs84
 
 # ---------------------------------------------------------------------------
 # Constants & Jyotish Lookup Tables
@@ -286,6 +287,66 @@ def compute_transits(now_utc: dt.datetime) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Sky alerts for the next 24 hours
+# ---------------------------------------------------------------------------
+
+def sky_alerts(now_utc: dt.datetime) -> list[str]:
+    """Sign changes, stations, full and new moon, eclipses, and Ekadashi at sunrise in Ahmedabad."""
+    loader = Loader(str(BASE_DIR))
+    eph, ts, step = loader("de421.bsp"), loader.timescale(), 10
+    earth, start = eph["earth"], now_utc.replace(second=0, microsecond=0)
+    t = ts.utc(start.year, start.month, start.day, start.hour, range(start.minute, start.minute + 1441, step))
+    ayan = citra_ayanamsa(earth, t)
+    vec = {name: (eph[key] - earth).at(t) for name, _, key in GRAHAS}
+    trop = {name: v.ecliptic_latlon(epoch=t)[1].degrees for name, v in vec.items()}
+    lon = {name: (x - ayan) % 360 for name, x in trop.items()}
+    lon["Rahu"] = (mean_rahu_tropical(t.ut1) - ayan) % 360
+    lon["Ketu"] = (lon["Rahu"] + 180) % 360
+
+    def at(i: int) -> str:
+        w = (start + dt.timedelta(minutes=step * int(i))).astimezone(IST)
+        return f"{w:%a} {w:%I:%M %p} IST".replace(" 0", " ")
+
+    out = []
+    for name, x in lon.items():
+        sign = (x // 30).astype(int)
+        for i in (sign[1:] != sign[:-1]).nonzero()[0]:
+            if name != "Moon":
+                out.append(f"**{name}** enters **{RASIS[sign[i + 1]]}**, around {at(i)}")
+        if name not in ("Sun", "Moon", "Rahu", "Ketu"):
+            back = ((trop[name][1:] - trop[name][:-1] + 540) % 360 - 180) < 0
+            for i in (back[1:] != back[:-1]).nonzero()[0]:
+                out.append(f"**{name}** turns **{'retrograde' if back[i + 1] else 'direct'}** in {RASIS[sign[i]]}")
+
+    diff = (lon["Moon"] - lon["Sun"]) % 360
+    for i in ((diff[1:] >= 180) & (diff[:-1] < 180)).nonzero()[0]:
+        out.append(f"**Purnima** is exact around {at(i)}")
+    for i in (diff[1:] < diff[:-1] - 180).nonzero()[0]:
+        out.append(f"**Amavasya** is exact around {at(i)}")
+
+    for when, kind in zip(*eclipselib.lunar_eclipses(t[0], t[-1], eph)[:2]):
+        if kind:  # 0 is penumbral, which nobody notices
+            w = when.utc_datetime().astimezone(IST)
+            out.append(f"**{eclipselib.LUNAR_ECLIPSES[kind]} lunar eclipse**, deepest around {w:%a %I:%M %p} IST")
+    # solar: how close the axis of the Moon's shadow passes to the centre of the Earth, in Earth radii
+    sun, moon = vec["Sun"].position.km, vec["Moon"].position.km
+    axis = (moon - sun) / ((moon - sun) ** 2).sum(axis=0) ** 0.5
+    miss = ((moon - (moon * axis).sum(axis=0) * axis) ** 2).sum(axis=0) ** 0.5 / 6371
+    miss[(moon * sun).sum(axis=0) < 0] = 99  # near full moon the axis points away
+    i = int(miss.argmin())
+    if miss[i] < 1.5 and 0 < i < len(miss) - 1:
+        out.append(f"**{'solar eclipse' if miss[i] < 1 else 'partial solar eclipse'}**, deepest around {at(i)}, seen only from part of the world")
+
+    day = start.astimezone(IST).replace(hour=0, minute=0)
+    rises, _ = almanac.find_discrete(ts.from_datetime(day), ts.from_datetime(day + dt.timedelta(days=1)),
+                                     almanac.sunrise_sunset(eph, wgs84.latlon(DEFAULT_LAT, DEFAULT_LON)))
+    tithi = int(norm360(sum(s * (eph[k] - earth).at(rises[0]).ecliptic_latlon(epoch=rises[0])[1].degrees
+                            for s, k in ((1, "moon"), (-1, "sun")))) // 12)
+    if tithi in (10, 25):  # ponytail: misses an Ekadashi that touches no sunrise; almanacs settle those by sect
+        out.append(f"**{'Shukla' if tithi == 10 else 'Krishna'} Ekadashi** today, by the tithi at sunrise in Ahmedabad")
+    return out
+
+# ---------------------------------------------------------------------------
 # Font Loading Helper
 # ---------------------------------------------------------------------------
 
@@ -543,6 +604,8 @@ def post_to_discord(webhook_url: str, data: dict[str, Any], png_bytes: bytes) ->
         )
     lines.append("```")
 
+    if data.get("alerts"):
+        lines += ["**SKY ALERTS, NEXT 24 HOURS**", *(f"\u2726 {a}" for a in data["alerts"])]
     lines.append("<@&1587371294197022821>")  # Daily Transits Ping role
     payload = {
         "username": "midnight transits",
@@ -564,6 +627,11 @@ def main() -> int:
     render_only = "--render-only" in sys.argv
     now_utc = dt.datetime.now(dt.timezone.utc)
     data = compute_transits(now_utc)
+    try:
+        data["alerts"] = sky_alerts(now_utc)
+    except Exception as e:  # the daily post matters more than the extras
+        print(f"ALERTS FAILED: {e}", file=sys.stderr)
+    print("ALERTS:", data.get("alerts"))
     png_bytes = render_transit_png(data)
 
     BASE_DIR.mkdir(parents=True, exist_ok=True)
