@@ -1,5 +1,5 @@
 """
-Daily Sidereal Lahiri Transit Chart Generator & Discord Webhook Poster
+Daily True Citrapaksha Transit Chart Generator & Discord Webhook Poster
 Server: midnight astro club (#daily-transits)
 Palette: Dark Academia Burgundy-Obsidian & Antique Gold
 """
@@ -18,7 +18,7 @@ from typing import Any
 
 import requests
 from PIL import Image, ImageDraw, ImageFont
-from skyfield.api import Loader
+from skyfield.api import Loader, Star
 
 # ---------------------------------------------------------------------------
 # Constants & Jyotish Lookup Tables
@@ -107,7 +107,7 @@ ACCENT_RED = (108, 26, 34, 255)
 
 
 # ---------------------------------------------------------------------------
-# Ephemeris & Panchanga Computation (Sidereal Lahiri)
+# Ephemeris & Panchanga Computation (True Citrapaksha)
 # ---------------------------------------------------------------------------
 
 def norm360(x: float) -> float:
@@ -128,12 +128,10 @@ def nakshatra_info(sid_lon: float) -> tuple[str, int, str]:
     return name, pada, lord
 
 
-def lahiri_ayanamsa(jd_ut: float) -> float:
-    """Chitrapaksha (Lahiri) Ayanamsa in degrees (matches Swiss Ephemeris within <0.01 deg)."""
-    T = (jd_ut - 2451545.0) / 36525.0  # Julian centuries from J2000.0
-    # J2000.0 Lahiri ~ 23 deg 51' 25.532" = 23.8570922 deg
-    # Precession rate ~ 5029.0966"/century + 1.11161"*T^2
-    return 23.8570922 + (5029.0966 * T + 1.11161 * T * T) / 3600.0
+def citra_ayanamsa(earth: Any, t: Any) -> float:
+    """True Citrapaksha: Spica at 180 deg, same star position as the tantricastro.com calculators."""
+    spica = Star(ra_hours=13.419883194, dec_degrees=-11.161319)
+    return norm360(earth.at(t).observe(spica).ecliptic_latlon(epoch=t)[1].degrees - 180.0)
 
 
 def mean_rahu_tropical(jd_ut: float) -> float:
@@ -160,7 +158,7 @@ def compute_transits(now_utc: dt.datetime) -> dict[str, Any]:
     t1 = ts.utc(dt_step.year, dt_step.month, dt_step.day, dt_step.hour, dt_step.minute, dt_step.second)
 
     jd_ut = t0.ut1
-    ayanamsa = lahiri_ayanamsa(jd_ut)
+    ayanamsa = citra_ayanamsa(earth, t0)
 
     planets: list[dict[str, Any]] = []
     sun_lon = 0.0
@@ -168,8 +166,8 @@ def compute_transits(now_utc: dt.datetime) -> dict[str, Any]:
 
     for name, code, body_key in GRAHAS:
         body = eph[body_key]
-        _, lon0, _ = earth.at(t0).observe(body).apparent().ecliptic_latlon(epoch="date")
-        _, lon1, _ = earth.at(t1).observe(body).apparent().ecliptic_latlon(epoch="date")
+        _, lon0, _ = (body - earth).at(t0).ecliptic_latlon(epoch=t0)
+        _, lon1, _ = (body - earth).at(t1).ecliptic_latlon(epoch=t1)
         trop0 = norm360(lon0.degrees)
         trop1 = norm360(lon1.degrees)
         delta = (trop1 - trop0 + 540.0) % 360.0 - 180.0
@@ -361,7 +359,7 @@ def render_transit_png(data: dict[str, Any]) -> bytes:
     panch = data["panchanga"]
     d.text((54, 44), "MIDNIGHT ASTRO CLUB  |  DAILY TRANSITS", font=f_title, fill=GOLD_BRIGHT)
     date_str = now_ist.strftime("%A, %d %B %Y  •  %I:%M %p IST")
-    meta_str = f"{date_str}   •   Sidereal Lahiri ({data['ayanamsa']:.2f}°)   •   Gochara (Aries = H1)"
+    meta_str = f"{date_str}   •   True Citrapaksha ({data['ayanamsa']:.2f}°)   •   Gochara (Aries = H1)"
     d.text((56, 88), meta_str, font=f_sub, fill=MUTED)
     d.line((54, 122, W - 54, 122), fill=GOLD_DIM, width=2)
 
@@ -499,7 +497,7 @@ def render_transit_png(data: dict[str, Any]) -> bytes:
     # Footer watermark
     d.text(
         (rx1, H - 38),
-        "generated via NASA JPL DE421 (Lahiri)  •  midnight astro club",
+        "generated via NASA JPL DE421 (True Citrapaksha)  •  midnight astro club",
         font=f_small,
         fill=GOLD_DIM,
         anchor="rm",
@@ -545,9 +543,11 @@ def post_to_discord(webhook_url: str, data: dict[str, Any], png_bytes: bytes) ->
         )
     lines.append("```")
 
+    lines.append("<@&1587371294197022821>")  # Daily Transits Ping role
     payload = {
         "username": "midnight transits",
         "content": "\n".join(lines),
+        "allowed_mentions": {"roles": ["1587371294197022821"]},
     }
 
     resp = requests.post(
